@@ -57,7 +57,7 @@ The header detection loop now handles three cases:
 
 - **Removed clipboard icon** from "Copy" button (📋 → "") — cosmetic change
 - **`overflow-x: hidden`** on `.table-wrap` — prevents horizontal scrollbar when total explicit column widths exceed container width. The `msg` column uses `text-overflow: ellipsis`; full content is available via click-to-expand modal.
-- **Removed `showTriggers` reset** in `resetAndLoadFile()` — `showTriggers` now persists across file changes, matching the requirement in AGENTS.md ("Persiste al cambiar de archivo")
+- **Removed `showTriggers` reset** in `resetAndLoadFile()` — `showTriggers` now persists across file changes
 
 ---
 

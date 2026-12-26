@@ -7,6 +7,7 @@ async function apiQuery(params, signal) {
 async function apiUploadFile(file) {
   const res = await fetch('/api/upload?name=' + encodeURIComponent(file.name), {
     method: 'POST',
+    headers: { 'X-Potatolog-Upload': '1' },
     body: file,
   });
   if (!res.ok) throw new Error('upload failed: ' + res.status + ' ' + res.statusText);
