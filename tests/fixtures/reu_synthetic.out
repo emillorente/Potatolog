@@ -1,0 +1,14 @@
+/*** Query (100ms) ******CONTEXT@INFO,compA,procA,,25/07/26 10:00:00,100ms,src1,10;meta***/
+SELECT * FROM users WHERE name = 'café'
+GO
+
+/*** Query (120ms) ******CONTEXT@DEBUG,compA,procA,,25/07/26 09:00:00,120ms,src1,11;meta***/
+UPDATE accounts SET note = '日本語'
+go
+
+/***
+/*** Query (80ms) ******CONTEXT@INFO,compB,procB,,25/07/26 10:30:00,80ms,src2,20;meta***/
+INSERT INTO logs VALUES ('Ω')
+GO
+
+/*** Query (40ms) ******CONTEXT@WARN,compB,procB,,25/07/26 11:00:00,40ms,src3,30;meta***/

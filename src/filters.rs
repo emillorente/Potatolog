@@ -1,10 +1,14 @@
 use regex::Regex;
 #[cfg(feature = "json")]
-use serde_derive::{Serialize, Deserialize};
+use serde_derive::{Deserialize, Serialize};
 use std::fmt::Debug;
 
-#[cfg_attr(feature = "json", derive(Serialize, Deserialize), serde(rename_all = "camelCase"))]
-#[derive(Clone)]
+#[cfg_attr(
+    feature = "json",
+    derive(Serialize, Deserialize),
+    serde(rename_all = "camelCase")
+)]
+#[derive(Clone, Debug)]
 pub enum Operation {
     If {
         condition: Condition,
@@ -21,8 +25,12 @@ pub enum Operation {
     SkipRecord,
 }
 
-#[cfg_attr(feature = "json", derive(Serialize, Deserialize), serde(rename_all = "camelCase"))]
-#[derive(Clone)]
+#[cfg_attr(
+    feature = "json",
+    derive(Serialize, Deserialize),
+    serde(rename_all = "camelCase")
+)]
+#[derive(Clone, Debug)]
 pub enum Expression {
     Record,
     Var(String),
@@ -30,8 +38,12 @@ pub enum Expression {
     Constant(String),
 }
 
-#[cfg_attr(feature = "json", derive(Serialize, Deserialize), serde(rename_all = "camelCase"))]
-#[derive(Clone)]
+#[cfg_attr(
+    feature = "json",
+    derive(Serialize, Deserialize),
+    serde(rename_all = "camelCase")
+)]
+#[derive(Clone, Debug)]
 pub enum Condition {
     Match {
         expression: Expression,
@@ -39,7 +51,7 @@ pub enum Condition {
     },
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Pattern {
     pub regex: String,
     pub compiled: Regex,
@@ -51,7 +63,7 @@ pub struct Pattern {
 impl serde::ser::Serialize for Pattern {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
-        S: serde::ser::Serializer
+        S: serde::ser::Serializer,
     {
         serializer.serialize_str(&self.regex)
     }
@@ -74,14 +86,14 @@ impl<'d> serde::de::Deserialize<'d> for Pattern {
 
             fn visit_str<E>(self, value: &str) -> Result<String, E>
             where
-                E: serde::de::Error
+                E: serde::de::Error,
             {
                 Ok(value.to_owned())
             }
 
             fn visit_string<E>(self, value: String) -> Result<String, E>
             where
-                E: serde::de::Error
+                E: serde::de::Error,
             {
                 Ok(value)
             }
@@ -105,7 +117,8 @@ impl Pattern {
             .capture_names() // Option<&str>
             .map(|v: Option<&str>| v.map(ToOwned::to_owned)) // Option<String>
             .collect();
-        let groups = all_groups.iter()
+        let groups = all_groups
+            .iter()
             .filter_map(|v| v.as_ref().cloned())
             .collect();
         Pattern {
@@ -166,7 +179,10 @@ impl Operation {
         else_ops: &[Operation],
     ) -> std::fmt::Result {
         match condition {
-            Condition::Match { expression, pattern } => {
+            Condition::Match {
+                expression,
+                pattern,
+            } => {
                 expression.print(f)?;
                 write!(f, " match \"{}\"", pattern.regex)?;
             }
@@ -181,7 +197,12 @@ impl Operation {
             }
         }
         let else_if = if else_ops.len() == 1 {
-            if let Operation::If { condition, then_ops, else_ops } = &else_ops[0] {
+            if let Operation::If {
+                condition,
+                then_ops,
+                else_ops,
+            } = &else_ops[0]
+            {
                 idt(f, indent)?;
                 write!(f, "ELIF ")?;
                 self.print_if_branch(f, indent, condition, then_ops, else_ops)?;
@@ -202,13 +223,13 @@ impl Operation {
         Ok(())
     }
 
-    pub fn print(
-        &self,
-        f: &mut std::fmt::Formatter,
-        indent: usize,
-    ) -> std::fmt::Result {
+    pub fn print(&self, f: &mut std::fmt::Formatter, indent: usize) -> std::fmt::Result {
         match self {
-            Operation::If { condition, then_ops, else_ops } => {
+            Operation::If {
+                condition,
+                then_ops,
+                else_ops,
+            } => {
                 idt(f, indent)?;
                 write!(f, "IF ")?;
                 self.print_if_branch(f, indent, condition, then_ops, else_ops)?;
@@ -235,11 +256,7 @@ impl Operation {
 }
 
 impl View {
-    pub fn print(
-        &self,
-        f: &mut std::fmt::Formatter,
-        indent: usize,
-    ) -> std::fmt::Result {
+    pub fn print(&self, f: &mut std::fmt::Formatter, indent: usize) -> std::fmt::Result {
         for operation in &self.operations {
             operation.print(f, indent)?;
         }
@@ -249,9 +266,8 @@ impl View {
 
 impl Debug for View {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        writeln!(f, "View [")?;
-        self.print(f, 1)?;
-        write!(f, "]")?;
-        Ok(())
+        f.debug_struct("View")
+            .field("operations", &self.operations)
+            .finish()
     }
 }

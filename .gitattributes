@@ -1,0 +1,4 @@
+# Synthetic test fixtures encode exact LF/CRLF/mixed byte sequences that are
+# part of the test contracts; disable Git's EOL conversion on checkout so
+# Windows matches the committed bytes.
+tests/fixtures/* -text

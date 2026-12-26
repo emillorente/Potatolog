@@ -15,10 +15,14 @@ pub struct LogFile {
 
 impl LogFile {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<LogFile, IoError> {
-        Ok(LogFile {
-            file: BufReader::new(fs::File::open(path)?),
+        Ok(Self::from_file(fs::File::open(path)?))
+    }
+
+    pub fn from_file(file: fs::File) -> LogFile {
+        LogFile {
+            file: BufReader::new(file),
             pos: 0,
-        })
+        }
     }
 }
 
@@ -60,10 +64,14 @@ pub struct LogCoreReader {
 
 impl LogCoreReader {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<LogCoreReader, IoError> {
-        Ok(LogCoreReader {
-            file: BufReader::new(fs::File::open(path)?),
+        Ok(Self::from_file(fs::File::open(path)?))
+    }
+
+    pub fn from_file(file: fs::File) -> LogCoreReader {
+        LogCoreReader {
+            file: BufReader::new(file),
             pos: 0,
-        })
+        }
     }
 }
 
@@ -79,7 +87,7 @@ impl LogReader for LogCoreReader {
     }
 
     fn read_record(&mut self) -> Result<Option<String>, IoError> {
-        let mut record = String::with_capacity(512);
+        let mut record: Vec<u8> = Vec::with_capacity(512);
         let mut state: u8 = 0;
         let mut started = false;
 
@@ -89,7 +97,7 @@ impl LogReader for LogCoreReader {
                 if record.is_empty() {
                     return Ok(None);
                 }
-                return Ok(Some(record));
+                return Ok(Some(String::from_utf8_lossy(&record).into_owned()));
             }
             let mut consumed = 0;
             for &byte in buf {
@@ -99,7 +107,7 @@ impl LogReader for LogCoreReader {
                     continue;
                 }
                 started = true;
-                record.push(byte as char);
+                record.push(byte);
 
                 match state {
                     0 if byte == b'~' => state = 1,
@@ -107,7 +115,7 @@ impl LogReader for LogCoreReader {
                     2 if byte == b'_' => state = 3,
                     3 if byte == b'~' => {
                         self.file.consume(consumed);
-                        return Ok(Some(record));
+                        return Ok(Some(String::from_utf8_lossy(&record).into_owned()));
                     }
                     _ => state = if byte == b'~' { 1 } else { 0 },
                 }
@@ -124,10 +132,14 @@ pub struct LogQueryReader {
 
 impl LogQueryReader {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<LogQueryReader, IoError> {
-        Ok(LogQueryReader {
-            file: BufReader::new(fs::File::open(path)?),
+        Ok(Self::from_file(fs::File::open(path)?))
+    }
+
+    pub fn from_file(file: fs::File) -> LogQueryReader {
+        LogQueryReader {
+            file: BufReader::new(file),
             pos: 0,
-        })
+        }
     }
 
     fn read_line_trim(&mut self) -> Result<Option<String>, IoError> {
@@ -137,8 +149,12 @@ impl LogQueryReader {
             return Ok(None);
         }
         self.pos += ret as u64;
-        if line.len() >= 2 && line.ends_with("\r\n") { line.pop(); line.pop(); }
-        else if !line.is_empty() && line.ends_with("\n") { line.pop(); }
+        if line.len() >= 2 && line.ends_with("\r\n") {
+            line.pop();
+            line.pop();
+        } else if !line.is_empty() && line.ends_with("\n") {
+            line.pop();
+        }
         Ok(Some(line))
     }
 }
@@ -188,19 +204,30 @@ impl LogReader for LogQueryReader {
 }
 
 pub fn detect_reader<P: AsRef<Path>>(path: P) -> Result<Box<dyn LogReader>, IoError> {
-    let path = path.as_ref();
-    let mut file = BufReader::new(fs::File::open(path)?);
+    let file = fs::File::open(path)?;
+    detect_reader_from_file(file)
+}
+
+/// Detect the format from an already-open file without reopening by path.
+pub fn detect_reader_from_file(mut file: fs::File) -> Result<Box<dyn LogReader>, IoError> {
     let mut buf = [0u8; 512];
-    let n = file.read(&mut buf)?;
+    let mut n = 0usize;
+    while n < buf.len() {
+        let read = file.read(&mut buf[n..])?;
+        if read == 0 {
+            break;
+        }
+        n += read;
+    }
+    file.seek(SeekFrom::Start(0))?;
     let head = String::from_utf8_lossy(&buf[..n]);
 
-    drop(file);
     if head.trim_start().starts_with("/***") {
-        Ok(Box::new(LogQueryReader::open(path)?))
+        Ok(Box::new(LogQueryReader::from_file(file)))
     } else if head.contains("~@_~") {
-        Ok(Box::new(LogCoreReader::open(path)?))
+        Ok(Box::new(LogCoreReader::from_file(file)))
     } else {
-        Ok(Box::new(LogFile::open(path)?))
+        Ok(Box::new(LogFile::from_file(file)))
     }
 }
 

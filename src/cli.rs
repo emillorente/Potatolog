@@ -12,8 +12,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .version(env!("CARGO_PKG_VERSION"))
         .subcommand(
             Command::new("process")
-                .about("Process a log file according to a view (JSON) and output records (JSON lines)")
-                .arg(Arg::new("VIEW").help("View definition (JSON file)").required(true))
+                .about(
+                    "Process a log file according to a view (JSON) and output records (JSON lines)",
+                )
+                .arg(
+                    Arg::new("VIEW")
+                        .help("View definition (JSON file)")
+                        .required(true),
+                )
                 .arg(Arg::new("LOG").help("Log file").required(true)),
         );
     #[cfg(feature = "web")]
@@ -30,9 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let matches = app.get_matches();
 
-    let (cmd, sub) = matches
-        .subcommand()
-        .unwrap_or(("web", &matches));
+    let (cmd, sub) = matches.subcommand().unwrap_or(("web", &matches));
 
     match cmd {
         "process" => run_process(sub),
@@ -50,9 +54,8 @@ fn run_process(matches: &ArgMatches) -> Result<(), Box<dyn std::error::Error>> {
     let log_path = matches.get_one::<String>("LOG").unwrap();
 
     let reader = {
-        readers::detect_reader(OsStr::new(log_path)).unwrap_or_else(|_| {
-            Box::new(readers::LogFile::open(OsStr::new(log_path)).unwrap())
-        })
+        readers::detect_reader(OsStr::new(log_path))
+            .unwrap_or_else(|_| Box::new(readers::LogFile::open(OsStr::new(log_path)).unwrap()))
     };
     let view = {
         let file = File::open(view_path)?;
@@ -72,23 +75,18 @@ fn run_process(matches: &ArgMatches) -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(feature = "web")]
 fn run_web(matches: &ArgMatches) -> Result<(), Box<dyn std::error::Error>> {
     potatolog::web::set_exe_dir_as_cwd();
-    let log_path = matches
-        .get_one::<String>("LOG")
-        .map(|p| p.to_owned());
+    let log_path = matches.get_one::<String>("LOG").map(|p| p.to_owned());
     if let Some(ref path) = log_path {
         potatolog::web::log_message(&format!("Log file: {path}"));
     } else {
         potatolog::web::log_message("No log file specified - load via UI upload.");
     }
+    let listener =
+        potatolog::web::bind_listener(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 8000)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(potatolog::web::serve(
-        [127, 0, 0, 1].into(),
-        8000,
-        log_path,
-        true,
-    ));
+    runtime.block_on(potatolog::web::serve_listener(listener, log_path, true))?;
     Ok(())
 }
 
@@ -97,5 +95,3 @@ fn run_web(_: &ArgMatches) -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("Web feature not enabled. Rebuild with --features web");
     std::process::exit(1);
 }
-
-

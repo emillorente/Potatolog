@@ -5,10 +5,11 @@ mod process;
 #[cfg(feature = "json")]
 pub mod query;
 pub mod readers;
-#[cfg(feature = "web")]
-pub mod web;
+pub mod storage;
 #[cfg(test)]
 mod tests;
+#[cfg(feature = "web")]
+pub mod web;
 
 pub use process::{FilteredLogIterator, process};
 
@@ -18,13 +19,9 @@ pub enum Color {
     #[cfg_attr(feature = "json", serde(rename = "default"))]
     Default,
     #[cfg_attr(feature = "json", serde(rename = "fixed"))]
-    Fixed {
-        color: String,
-    },
+    Fixed { color: String },
     #[cfg_attr(feature = "json", serde(rename = "fromValue"))]
-    FromValue {
-        value: String,
-    },
+    FromValue { value: String },
 }
 
 #[cfg_attr(feature = "json", derive(serde_derive::Serialize))]

@@ -1,0 +1,6 @@
+2024-01-01T10:00:00 127.0.0.1 - - [01/Jan/2024:10:00:00 +0000] "GET /index.html" 200 512
+2024-01-01T10:00:01 service=payments ERROR: could not settle
+2024-01-01T10:00:02 service=payments DEBUG: trace only
+2024-01-01T10:00:03 café ñ 日本語 🚀 plain unicode
+continuation without timestamp
+

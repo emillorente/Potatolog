@@ -1,38 +1,141 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
-use std::sync::{Arc, RwLock};
+use std::path::Path;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 
 use crate::filters::View;
 use crate::process;
 use crate::readers;
+use crate::storage::UploadStore;
 
-type RecordCache = Arc<RwLock<HashMap<String, Arc<CachedDataSet>>>>;
+/// Maximum number of parsed records kept for a single dataset.
+pub const MAX_RECORDS_PER_FILE: usize = 1_500_000;
+/// Bounded in-memory dataset cache.
+pub const MAX_CACHE_ENTRIES: usize = 4;
+pub const MAX_CACHED_RECORDS: usize = 2_000_000;
+pub const CACHE_TTL: Duration = Duration::from_secs(300);
+/// Response pagination bounds.
+pub const DEFAULT_LIMIT: usize = 100;
+pub const MAX_LIMIT: usize = 200;
+/// Strict bounds for the typed `userJson` parameter.
+pub const MAX_USER_JSON_BYTES: usize = 16 * 1024;
+pub const MAX_USER_JSON_VALUES: usize = 512;
 
-#[derive(Clone)]
+struct CacheSlot {
+    data: Option<Arc<CachedDataSet>>,
+    loaded_at: Instant,
+    loading: bool,
+    epoch: u64,
+    last_result: Option<Result<Arc<CachedDataSet>, QueryError>>,
+}
+
+impl Default for CacheSlot {
+    fn default() -> Self {
+        CacheSlot {
+            data: None,
+            loaded_at: Instant::now(),
+            loading: false,
+            epoch: 0,
+            last_result: None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct CacheInner {
+    map: HashMap<String, CacheSlot>,
+}
+
+struct CacheState {
+    inner: Mutex<CacheInner>,
+    cv: Condvar,
+}
+
 struct CachedDataSet {
     records: Vec<crate::Record>,
     iso_dates: Vec<Option<String>>,
     has_non_triggers: bool,
+    users: Vec<String>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueryError {
     NotFound,
+    TooLarge,
+    BadRequest,
+    Failed,
 }
 
 #[derive(Clone)]
 pub struct AppState {
     pub default_file: Option<String>,
-    cache: RecordCache,
+    cache: Arc<CacheState>,
+    pub uploads: Arc<UploadStore>,
 }
 
 impl AppState {
     pub fn new(default_file: Option<String>) -> Self {
         Self {
             default_file,
-            cache: Arc::new(RwLock::new(HashMap::new())),
+            cache: Arc::new(CacheState {
+                inner: Mutex::new(CacheInner::default()),
+                cv: Condvar::new(),
+            }),
+            uploads: Arc::new(UploadStore::new()),
+        }
+    }
+
+    /// Expire uploads and cached datasets. Called periodically by the server.
+    pub fn cleanup_expired(&self) {
+        let removed = self.uploads.cleanup_expired();
+        let mut guard = lock_cache(&self.cache);
+        for id in removed {
+            guard.map.remove(&format!("u:{id}"));
+        }
+        let now = Instant::now();
+        let expired: Vec<String> = guard
+            .map
+            .iter()
+            .filter(|(_, slot)| {
+                !slot.loading
+                    && slot
+                        .data
+                        .as_ref()
+                        .map(|_| now.duration_since(slot.loaded_at) > CACHE_TTL)
+                        .unwrap_or(true)
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in expired {
+            guard.map.remove(&key);
+        }
+        // Drop any cache entry whose upload no longer exists (for example a
+        // loader that finished just as the TTL cleanup removed the file).
+        let upload_keys: Vec<(String, String)> = guard
+            .map
+            .iter()
+            .filter(|(_, slot)| !slot.loading)
+            .filter_map(|(k, _)| k.strip_prefix("u:").map(|id| (k.clone(), id.to_owned())))
+            .collect();
+        for (key, id) in upload_keys {
+            if !self.uploads.is_active(&id) {
+                guard.map.remove(&key);
+            }
+        }
+    }
+
+    fn invalidate_cache_key(&self, key: &str) {
+        let mut guard = lock_cache(&self.cache);
+        if let Some(slot) = guard.map.get_mut(key) {
+            if slot.loading {
+                slot.data = None;
+                slot.last_result = Some(Err(QueryError::NotFound));
+            } else {
+                guard.map.remove(key);
+            }
         }
     }
 }
@@ -41,6 +144,33 @@ impl AppState {
 pub struct QueryResponse {
     pub r: Vec<serde_json::Value>,
     pub t: usize,
+    pub active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub u: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ut: Option<usize>,
+}
+
+impl QueryResponse {
+    fn inactive(users: bool) -> QueryResponse {
+        if users {
+            QueryResponse {
+                r: Vec::new(),
+                t: 0,
+                active: false,
+                u: Some(Vec::new()),
+                ut: Some(0),
+            }
+        } else {
+            QueryResponse {
+                r: Vec::new(),
+                t: 0,
+                active: false,
+                u: None,
+                ut: None,
+            }
+        }
+    }
 }
 
 pub fn set_exe_dir_as_cwd() {
@@ -53,202 +183,147 @@ pub fn set_exe_dir_as_cwd() {
 
 pub fn log_message(msg: &str) {
     eprintln!("{msg}");
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let log_path = dir.join("potatolog.log");
-            use std::io::Write;
-            if let Ok(mut file) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(log_path)
-            {
-                use std::time::SystemTime;
-                let ts = SystemTime::now()
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                let _ = writeln!(file, "[{ts}] {msg}");
-            }
+}
+
+#[derive(Clone)]
+enum Source {
+    Upload(String),
+    DefaultPath(String),
+}
+
+impl Source {
+    fn cache_key(&self) -> String {
+        match self {
+            Source::Upload(id) => format!("u:{id}"),
+            Source::DefaultPath(path) => format!("d:{path}"),
         }
     }
 }
 
-pub fn query_records(state: &AppState, params: &HashMap<String, String>) -> Result<QueryResponse, QueryError> {
-    let path = params
-        .get("file")
-        .cloned()
-        .or_else(|| state.default_file.clone());
-    let path = match path {
-        Some(p) => p,
-        None => {
-            return Ok(QueryResponse {
-                r: vec![],
-                t: 0,
-            });
+fn resolve_source(state: &AppState, params: &HashMap<String, String>) -> Option<Source> {
+    match params.get("file").map(String::as_str) {
+        Some(id) if !id.is_empty() => {
+            if state.uploads.is_active(id) {
+                Some(Source::Upload(id.to_owned()))
+            } else {
+                state.invalidate_cache_key(&format!("u:{id}"));
+                None
+            }
         }
-    };
-    // Security: only allow files from temp dir or the default file
-    let allowed = std::env::temp_dir().join("potatolog");
-    let path_ref = std::path::Path::new(&path);
-    if !path_ref.starts_with(&allowed)
-        && state.default_file.as_ref().map_or(true, |d| path_ref != std::path::Path::new(d))
-    {
-        return Ok(QueryResponse { r: vec![], t: 0 });
+        _ => state
+            .default_file
+            .as_ref()
+            .filter(|p| !p.is_empty())
+            .map(|p| Source::DefaultPath(p.clone())),
     }
-    let refresh = params.get("refresh").map(|v| v == "true").unwrap_or(false);
-    let data = cached_records(state, &path, refresh)?;
+}
+
+fn parse_limit(params: &HashMap<String, String>) -> usize {
+    params
+        .get("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_LIMIT)
+        .min(MAX_LIMIT)
+}
+
+fn parse_skip(params: &HashMap<String, String>) -> usize {
+    params
+        .get("skip")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0)
+}
+
+pub fn query_records(
+    state: &AppState,
+    params: &HashMap<String, String>,
+) -> Result<QueryResponse, QueryError> {
+    let skip = parse_skip(params);
+    let limit = parse_limit(params);
+    let users_only = params
+        .get("users")
+        .map(|v| v.as_str() == "true")
+        .unwrap_or(false);
+    let refresh = params
+        .get("refresh")
+        .map(|v| v.as_str() == "true")
+        .unwrap_or(false);
+
+    let source = match resolve_source(state, params) {
+        Some(s) => s,
+        None => return Ok(QueryResponse::inactive(users_only)),
+    };
+    let key = source.cache_key();
+
+    let data = match cached_records(state, &key, &source, refresh) {
+        Ok(data) => data,
+        Err(QueryError::NotFound) => {
+            state.invalidate_cache_key(&key);
+            return Ok(QueryResponse::inactive(users_only));
+        }
+        Err(e) => return Err(e),
+    };
+
+    if users_only {
+        let total = data.users.len();
+        let page: Vec<String> = data.users.iter().skip(skip).take(limit).cloned().collect();
+        return Ok(QueryResponse {
+            r: Vec::new(),
+            t: 0,
+            active: true,
+            u: Some(page),
+            ut: Some(total),
+        });
+    }
+
+    let filters = build_filters(state, params, data.has_non_triggers)?;
     let all_records = &data.records;
     let iso_dates = &data.iso_dates;
-    let has_non_triggers = data.has_non_triggers;
-    let empty_ts = iso_dates.iter().filter(|d| d.is_none()).count();
-    let skip: usize = params.get("skip").and_then(|v| v.parse().ok()).unwrap_or(0);
-    let limit: usize = params.get("limit").and_then(|v| v.parse().ok()).unwrap_or(2000);
 
-    let f_level = params.get("level").map(String::as_str).unwrap_or("");
-    let f_comp = params.get("comp").map(String::as_str).unwrap_or("");
-    let f_proc = params.get("proc").map(String::as_str).unwrap_or("");
-    let f_thread = params.get("thread").map(String::as_str).unwrap_or("");
-    let f_users = parse_user_filters(params.get("user").map(String::as_str).unwrap_or(""));
-    let f_msg = params.get("msg").map(String::as_str).unwrap_or("");
-    let f_source = params.get("source").map(String::as_str).unwrap_or("");
-    let f_line = params.get("line").map(String::as_str).unwrap_or("");
-    let f_source_c = params.get("sourceC").map(String::as_str).unwrap_or("");
-    let f_line_c = params.get("lineC").map(String::as_str).unwrap_or("");
-    let f_date_from = params.get("dateFrom").map(String::as_str).unwrap_or("");
-    let f_date_to = params.get("dateTo").map(String::as_str).unwrap_or("");
-    let f_date_to_adj: String;
-    let f_date_to_ref = if !f_date_to.is_empty() && !f_date_to.contains(':') {
-        f_date_to_adj = format!("{f_date_to}T23:59:59");
-        f_date_to_adj.as_str()
-    } else if !f_date_to.is_empty() && f_date_to.len() <= 16 {
-        f_date_to_adj = format!("{f_date_to}:59");
-        f_date_to_adj.as_str()
-    } else {
-        f_date_to
-    };
-    let f_show_triggers = params.get("showTriggers").map(|v| v == "true").unwrap_or(false);
-
-    let has_date_from = !f_date_from.is_empty();
-    let has_date_to = !f_date_to.is_empty();
-    let main_end = all_records.len() - empty_ts;
-
-    let has_text_filters = !f_level.is_empty()
-        || !f_comp.is_empty()
-        || !f_proc.is_empty()
-        || !f_thread.is_empty()
-        || !f_users.is_empty()
-        || !f_msg.is_empty()
-        || !f_source.is_empty()
-        || !f_line.is_empty()
-        || !f_source_c.is_empty()
-        || !f_line_c.is_empty();
-
-    if !has_text_filters && !has_date_from && !has_date_to {
-        if f_show_triggers || !data.has_non_triggers {
-            // No filters at all — fast path
-            let total = all_records.len();
-            let out_records: Vec<serde_json::Value> = all_records
-                .iter()
-                .skip(skip)
-                .take(limit)
-                .map(record_to_json)
-                .collect();
-            return Ok(QueryResponse { r: out_records, t: total });
-        }
-        // Only trigger filter — lightweight pass
-        let matching: Vec<usize> = all_records
-            .iter()
-            .enumerate()
-            .filter(|(_, rec)| {
-                let comp = rec.get("component").unwrap_or("");
-                !(comp.len() >= 7 && comp.as_bytes()[..7].eq_ignore_ascii_case(b"TRIGGER"))
-            })
-            .map(|(i, _)| i)
-            .collect();
-        let total = matching.len();
-        let out_records: Vec<serde_json::Value> = matching
+    if !filters.has_any_filter() {
+        // No filters at all — fast path, no index vector.
+        let total = all_records.len();
+        let out_records: Vec<serde_json::Value> = all_records
             .iter()
             .skip(skip)
             .take(limit)
-            .map(|&i| record_to_json(&all_records[i]))
+            .map(record_to_json)
             .collect();
-        return Ok(QueryResponse { r: out_records, t: total });
+        return Ok(QueryResponse {
+            r: out_records,
+            t: total,
+            active: true,
+            u: None,
+            ut: None,
+        });
     }
 
-    let f_level_lc = f_level.to_ascii_lowercase();
-    let f_comp_lc = f_comp.to_ascii_lowercase();
-    let f_proc_lc = f_proc.to_ascii_lowercase();
-    let f_thread_lc = f_thread.to_ascii_lowercase();
-    let f_msg_lc = f_msg.to_ascii_lowercase();
-    let f_source_lc = f_source.to_ascii_lowercase();
-    let f_line_lc = f_line.to_ascii_lowercase();
-    let f_source_c_lc = f_source_c.to_ascii_lowercase();
-    let f_line_c_lc = f_line_c.to_ascii_lowercase();
-
-
-    let date_break = if has_date_from {
-        // Binary search: records are newest-first, dates are ISO strings
-        // Find the first record where date < f_date_from
-        let mut lo = 0usize;
-        let mut hi = main_end;
-        while lo < hi {
-            let mid = (lo + hi) / 2;
-            match &iso_dates[mid] {
-                Some(iso) if iso.as_str() >= f_date_from => lo = mid + 1,
-                _ => hi = mid,
+    if filters.only_trigger_filter() {
+        let mut total = 0usize;
+        let mut out_records = Vec::new();
+        for rec in all_records.iter() {
+            let comp = rec.get("component").unwrap_or("");
+            if is_trigger_component(comp) {
+                continue;
             }
+            if total >= skip && out_records.len() < limit {
+                out_records.push(record_to_json(rec));
+            }
+            total += 1;
         }
-        lo
-    } else {
-        main_end
-    };
+        return Ok(QueryResponse {
+            r: out_records,
+            t: total,
+            active: true,
+            u: None,
+            ut: None,
+        });
+    }
 
-    let matching: Vec<usize> = all_records[..date_break]
+    let matching: Vec<usize> = all_records
         .par_iter()
         .enumerate()
-        .filter(|(i, rec)| {
-            record_matches(
-                rec,
-                *i,
-                iso_dates,
-                &f_level_lc,
-                &f_comp_lc,
-                &f_proc_lc,
-                &f_thread_lc,
-                &f_users,
-                &f_msg_lc,
-                &f_source_lc,
-                &f_line_lc,
-                &f_source_c_lc,
-                &f_line_c_lc,
-                f_show_triggers,
-                has_non_triggers,
-                has_date_to,
-                f_date_to_ref,
-            )
-        })
+        .filter(|(i, rec)| filters.matches(rec, iso_dates.get(*i).and_then(|d| d.as_deref())))
         .map(|(i, _)| i)
-        .chain((main_end..all_records.len()).into_par_iter().filter(|&i| {
-            record_matches(
-                &all_records[i],
-                i,
-                iso_dates,
-                &f_level_lc,
-                &f_comp_lc,
-                &f_proc_lc,
-                &f_thread_lc,
-                &f_users,
-                &f_msg_lc,
-                &f_source_lc,
-                &f_line_lc,
-                &f_source_c_lc,
-                &f_line_c_lc,
-                f_show_triggers,
-                has_non_triggers,
-                false,
-                f_date_to_ref,
-            )
-        }))
         .collect();
 
     let total = matching.len();
@@ -262,189 +337,542 @@ pub fn query_records(state: &AppState, params: &HashMap<String, String>) -> Resu
     Ok(QueryResponse {
         r: out_records,
         t: total,
+        active: true,
+        u: None,
+        ut: None,
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn record_matches(
-    rec: &crate::Record,
-    i: usize,
-    iso_dates: &[Option<String>],
-    f_level_lc: &str,
-    f_comp_lc: &str,
-    f_proc_lc: &str,
-    f_thread_lc: &str,
-    f_users: &[String],
-    f_msg_lc: &str,
-    f_source_lc: &str,
-    f_line_lc: &str,
-    f_source_c_lc: &str,
-    f_line_c_lc: &str,
-    f_show_triggers: bool,
-    has_non_triggers: bool,
-    has_date_to: bool,
-    f_date_to_ref: &str,
-) -> bool {
-    // Single pass to extract fields (avoids 11 linear searches)
-    let mut level = "";
-    let mut comp = "";
-    let mut proc = "";
-    let mut thread = "";
-    let mut user = "";
-    let mut msg = rec.text.as_str();
-    let mut source = "";
-    let mut line = "";
-    let mut source_c = "";
-    let mut line_c = "";
-    for (k, v) in &rec.variables {
-        let s = v.as_str();
-        match k.as_str() {
-            "level" => level = s,
-            "component" => comp = s,
-            "proc" => proc = s,
-            "thread" => thread = s,
-            "user" => user = s,
-            "message" => msg = s,
-            "source" => source = s,
-            "line" => line = s,
-            "sourceC" => source_c = s,
-            "lineC" => line_c = s,
-            _ => {}
+enum UserFilter {
+    Csv(Vec<String>),
+    Json(Vec<String>),
+}
+
+impl UserFilter {
+    fn is_empty(&self) -> bool {
+        match self {
+            UserFilter::Csv(v) | UserFilter::Json(v) => v.is_empty(),
         }
     }
 
-    if !f_level_lc.is_empty() && !level.to_ascii_lowercase().contains(f_level_lc) {
-        return false;
-    }
-    if !f_comp_lc.is_empty() && !comp.to_ascii_lowercase().contains(f_comp_lc) {
-        return false;
-    }
-    if !f_proc_lc.is_empty() && !proc.to_ascii_lowercase().contains(f_proc_lc) {
-        return false;
-    }
-    if !f_thread_lc.is_empty() && !thread.to_ascii_lowercase().contains(f_thread_lc) {
-        return false;
-    }
-    if !matches_user_filter(user, f_users) {
-        return false;
-    }
-    if !f_msg_lc.is_empty() && !msg.to_ascii_lowercase().contains(f_msg_lc) {
-        return false;
-    }
-    if !f_source_lc.is_empty() && !source.to_ascii_lowercase().contains(f_source_lc) {
-        return false;
-    }
-    if !f_line_lc.is_empty() && !line.to_ascii_lowercase().contains(f_line_lc) {
-        return false;
-    }
-    if !f_source_c_lc.is_empty() && !source_c.to_ascii_lowercase().contains(f_source_c_lc) {
-        return false;
-    }
-    if !f_line_c_lc.is_empty() && !line_c.to_ascii_lowercase().contains(f_line_c_lc) {
-        return false;
-    }
-    if !f_show_triggers && has_non_triggers && comp.len() >= 7 && comp.as_bytes()[..7].eq_ignore_ascii_case(b"TRIGGER") {
-        return false;
-    }
-    if has_date_to {
-        if let Some(ref iso) = iso_dates[i] {
-            if iso.as_str() > f_date_to_ref {
-                return false;
+    fn matches(&self, user: &str) -> bool {
+        match self {
+            UserFilter::Csv(filters) => {
+                if filters.is_empty() {
+                    true
+                } else {
+                    filters.iter().any(|f| {
+                        f.len() == user.len() && f.as_bytes().eq_ignore_ascii_case(user.as_bytes())
+                    })
+                }
+            }
+            UserFilter::Json(values) => {
+                if values.is_empty() {
+                    true
+                } else {
+                    // Exact string match, OR semantics.
+                    values.iter().any(|v| v == user)
+                }
             }
         }
     }
-    true
+}
+
+struct QueryFilters {
+    level_lc: String,
+    comp_lc: String,
+    proc_lc: String,
+    thread_lc: String,
+    msg_lc: String,
+    source_lc: String,
+    line_lc: String,
+    source_c_lc: String,
+    line_c_lc: String,
+    users: UserFilter,
+    show_triggers: bool,
+    has_non_triggers: bool,
+    date_from: Option<String>,
+    date_to: Option<String>,
+}
+
+impl QueryFilters {
+    fn has_any_filter(&self) -> bool {
+        !self.level_lc.is_empty()
+            || !self.comp_lc.is_empty()
+            || !self.proc_lc.is_empty()
+            || !self.thread_lc.is_empty()
+            || !self.users.is_empty()
+            || !self.msg_lc.is_empty()
+            || !self.source_lc.is_empty()
+            || !self.line_lc.is_empty()
+            || !self.source_c_lc.is_empty()
+            || !self.line_c_lc.is_empty()
+            || (!self.show_triggers && self.has_non_triggers)
+            || self.date_from.is_some()
+            || self.date_to.is_some()
+    }
+
+    fn only_trigger_filter(&self) -> bool {
+        !self.show_triggers
+            && self.has_non_triggers
+            && self.level_lc.is_empty()
+            && self.comp_lc.is_empty()
+            && self.proc_lc.is_empty()
+            && self.thread_lc.is_empty()
+            && self.users.is_empty()
+            && self.msg_lc.is_empty()
+            && self.source_lc.is_empty()
+            && self.line_lc.is_empty()
+            && self.source_c_lc.is_empty()
+            && self.line_c_lc.is_empty()
+            && self.date_from.is_none()
+            && self.date_to.is_none()
+    }
+
+    fn matches(&self, rec: &crate::Record, iso: Option<&str>) -> bool {
+        // Single pass to extract fields (avoids 11 linear searches).
+        let mut level = "";
+        let mut comp = "";
+        let mut proc = "";
+        let mut thread = "";
+        let mut user = "";
+        let mut msg = rec.text.as_str();
+        let mut source = "";
+        let mut line = "";
+        let mut source_c = "";
+        let mut line_c = "";
+        for (k, v) in &rec.variables {
+            let s = v.as_str();
+            match k.as_str() {
+                "level" => level = s,
+                "component" => comp = s,
+                "proc" => proc = s,
+                "thread" => thread = s,
+                "user" => user = s,
+                "message" => msg = s,
+                "source" => source = s,
+                "line" => line = s,
+                "sourceC" => source_c = s,
+                "lineC" => line_c = s,
+                _ => {}
+            }
+        }
+
+        if !self.level_lc.is_empty() && !contains_ascii_ci(level, &self.level_lc) {
+            return false;
+        }
+        if !self.comp_lc.is_empty() && !contains_ascii_ci(comp, &self.comp_lc) {
+            return false;
+        }
+        if !self.proc_lc.is_empty() && !contains_ascii_ci(proc, &self.proc_lc) {
+            return false;
+        }
+        if !self.thread_lc.is_empty() && !contains_ascii_ci(thread, &self.thread_lc) {
+            return false;
+        }
+        if !self.users.matches(user) {
+            return false;
+        }
+        if !self.msg_lc.is_empty() && !contains_ascii_ci(msg, &self.msg_lc) {
+            return false;
+        }
+        if !self.source_lc.is_empty() && !contains_ascii_ci(source, &self.source_lc) {
+            return false;
+        }
+        if !self.line_lc.is_empty() && !contains_ascii_ci(line, &self.line_lc) {
+            return false;
+        }
+        if !self.source_c_lc.is_empty() && !contains_ascii_ci(source_c, &self.source_c_lc) {
+            return false;
+        }
+        if !self.line_c_lc.is_empty() && !contains_ascii_ci(line_c, &self.line_c_lc) {
+            return false;
+        }
+        if !self.show_triggers && self.has_non_triggers && is_trigger_component(comp) {
+            return false;
+        }
+        if self.date_from.is_some() || self.date_to.is_some() {
+            let Some(iso) = iso else {
+                // Date filtering never includes undated records.
+                return false;
+            };
+            if let Some(from) = &self.date_from {
+                if iso < from.as_str() {
+                    return false;
+                }
+            }
+            if let Some(to) = &self.date_to {
+                if iso > to.as_str() {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+fn build_filters(
+    _state: &AppState,
+    params: &HashMap<String, String>,
+    has_non_triggers: bool,
+) -> Result<QueryFilters, QueryError> {
+    let get = |k: &str| params.get(k).map(String::as_str).unwrap_or("");
+
+    let users = match params.get("userJson") {
+        Some(raw) => {
+            if raw.len() > MAX_USER_JSON_BYTES {
+                return Err(QueryError::BadRequest);
+            }
+            // Typed deserialization only: Vec<String>, no arbitrary JSON values.
+            let values: Vec<String> =
+                serde_json::from_str(raw).map_err(|_| QueryError::BadRequest)?;
+            if values.len() > MAX_USER_JSON_VALUES {
+                return Err(QueryError::BadRequest);
+            }
+            if values.iter().any(|v| v.len() > 1024) {
+                return Err(QueryError::BadRequest);
+            }
+            UserFilter::Json(values)
+        }
+        None => UserFilter::Csv(parse_user_filters(get("user"))),
+    };
+
+    let raw_date_to = get("dateTo");
+    let date_to = if !raw_date_to.is_empty() && !raw_date_to.contains(':') {
+        format!("{raw_date_to}T23:59:59")
+    } else if !raw_date_to.is_empty() && raw_date_to.len() <= 16 {
+        format!("{raw_date_to}:59")
+    } else {
+        raw_date_to.to_owned()
+    };
+    let date_from = get("dateFrom");
+
+    Ok(QueryFilters {
+        level_lc: get("level").to_ascii_lowercase(),
+        comp_lc: get("comp").to_ascii_lowercase(),
+        proc_lc: get("proc").to_ascii_lowercase(),
+        thread_lc: get("thread").to_ascii_lowercase(),
+        msg_lc: get("msg").to_ascii_lowercase(),
+        source_lc: get("source").to_ascii_lowercase(),
+        line_lc: get("line").to_ascii_lowercase(),
+        source_c_lc: get("sourceC").to_ascii_lowercase(),
+        line_c_lc: get("lineC").to_ascii_lowercase(),
+        users,
+        show_triggers: get("showTriggers") == "true",
+        has_non_triggers,
+        date_from: if date_from.is_empty() {
+            None
+        } else {
+            Some(date_from.to_owned())
+        },
+        date_to: if date_to.is_empty() {
+            None
+        } else {
+            Some(date_to)
+        },
+    })
+}
+
+/// ASCII case-insensitive substring test without allocating per record.
+/// `needle_lower` must already be ASCII-lowercased.
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    let hay = haystack.as_bytes();
+    let needle = needle_lower.as_bytes();
+    if needle.len() > hay.len() {
+        return false;
+    }
+    for start in 0..=(hay.len() - needle.len()) {
+        let mut ok = true;
+        for (offset, &nb) in needle.iter().enumerate() {
+            if !hay[start + offset].eq_ignore_ascii_case(&nb) {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_trigger_component(comp: &str) -> bool {
+    comp.len() >= 7 && comp.as_bytes()[..7].eq_ignore_ascii_case(b"TRIGGER")
 }
 
 fn record_to_json(rec: &crate::Record) -> serde_json::Value {
     let mut comp = "";
     let mut msg = rec.text.as_str();
+    let mut has_message = false;
     for (k, v) in &rec.variables {
         let s = v.as_str();
         match k.as_str() {
             "component" => comp = s,
-            "message" => msg = s,
+            "message" => {
+                msg = s;
+                has_message = true;
+            }
             _ => {}
         }
     }
-    let is_trigger = comp.len() >= 7 && comp.as_bytes()[..7].eq_ignore_ascii_case(b"TRIGGER");
+    let is_trigger = is_trigger_component(comp);
     let op_class = detect_op_class(msg);
     let mut vars = serde_json::Map::with_capacity(rec.variables.len());
     for (k, v) in &rec.variables {
         vars.insert(k.clone(), serde_json::Value::String(v.clone()));
     }
-    serde_json::json!({
+    let mut row = serde_json::json!({
         "v": serde_json::Value::Object(vars),
         "c": rec.color,
         "op": op_class,
         "tr": is_trigger,
+    });
+    if !has_message {
+        row["text"] = serde_json::Value::String(rec.text.clone());
+    }
+    row
+}
+
+fn load_records_for(state: &AppState, source: &Source) -> Result<CachedDataSet, QueryError> {
+    let (file, display_name, parent) = match source {
+        Source::Upload(id) => {
+            let opened = state
+                .uploads
+                .open_for_query(id)
+                .ok_or(QueryError::NotFound)?;
+            (opened.file, opened.display_name, None)
+        }
+        Source::DefaultPath(path) => {
+            let file = File::open(path).map_err(|_| QueryError::NotFound)?;
+            let p = Path::new(path);
+            let name = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_owned();
+            let parent = p.parent().map(|d| d.to_path_buf());
+            (file, name, parent)
+        }
+    };
+    load_records_from_file(file, &display_name, parent.as_deref())
+}
+
+fn load_records_from_file(
+    file: File,
+    display_name: &str,
+    view_parent: Option<&Path>,
+) -> Result<CachedDataSet, QueryError> {
+    let reader = readers::detect_reader_from_file(file).map_err(|_| QueryError::NotFound)?;
+    let view = view_for_name_and_dir(display_name, view_parent);
+
+    let mut parsed: Vec<(crate::Record, Option<String>)> = Vec::new();
+    let mut has_non_triggers = false;
+    let mut users_set: BTreeSet<String> = BTreeSet::new();
+
+    for record in process(reader, view) {
+        let rec = match record {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        if parsed.len() >= MAX_RECORDS_PER_FILE {
+            return Err(QueryError::TooLarge);
+        }
+        let mut comp = "";
+        let mut user = "";
+        let mut ts = "";
+        let mut ts_found = false;
+        for (k, v) in &rec.variables {
+            let s = v.as_str();
+            match k.as_str() {
+                "component" => comp = s,
+                "user" => user = s,
+                "timestamp" | "time" if !ts_found => {
+                    ts = s;
+                    ts_found = true;
+                }
+                _ => {}
+            }
+        }
+        if !has_non_triggers && !is_trigger_component(comp) {
+            has_non_triggers = true;
+        }
+        if !user.is_empty() {
+            users_set.insert(user.to_owned());
+        }
+        let iso = if ts_found && !ts.is_empty() {
+            date_str_to_iso(ts)
+        } else {
+            None
+        };
+        parsed.push((rec, iso));
+    }
+
+    // Newest first by reverse read order. Undated records go at the end in a
+    // stable way, preserving the reverse-read order inside both groups.
+    parsed.reverse();
+    let mut dated: Vec<(crate::Record, Option<String>)> = Vec::with_capacity(parsed.len());
+    let mut undated: Vec<(crate::Record, Option<String>)> = Vec::new();
+    for pair in parsed {
+        if pair.1.is_some() {
+            dated.push(pair);
+        } else {
+            undated.push(pair);
+        }
+    }
+    dated.extend(undated);
+
+    let mut records = Vec::with_capacity(dated.len());
+    let mut iso_dates = Vec::with_capacity(dated.len());
+    for (rec, iso) in dated {
+        records.push(rec);
+        iso_dates.push(iso);
+    }
+
+    Ok(CachedDataSet {
+        records,
+        iso_dates,
+        has_non_triggers,
+        users: users_set.into_iter().collect(),
     })
 }
 
-fn load_records(path: &str) -> Result<CachedDataSet, QueryError> {
-    let reader = readers::detect_reader(path).map_err(|_| QueryError::NotFound)?;
-    let view = view_for_file(path);
-    let mut records: Vec<crate::Record> = process(reader, view).filter_map(|r| r.ok()).collect();
-    records.reverse();
-    let mut with_ts: Vec<(crate::Record, Option<String>)> = Vec::with_capacity(records.len());
-    let mut has_non_triggers = false;
-    for rec in records {
-        if !has_non_triggers {
-            let comp = rec.get("component").unwrap_or("");
-            if !(comp.len() >= 7 && comp.as_bytes()[..7].eq_ignore_ascii_case(b"TRIGGER")) {
-                has_non_triggers = true;
-            }
-        }
-        let iso = rec
-            .variables
-            .iter()
-            .find_map(|(k, v)| {
-                if k == "timestamp" || k == "time" { Some(v.as_str()) } else { None }
-            })
-            .filter(|s| !s.is_empty())
-            .and_then(date_str_to_iso);
-        with_ts.push((rec, iso));
-    }
-    let mut i = 0;
-    for j in 0..with_ts.len() {
-        if with_ts[j].1.is_some() {
-            if i != j {
-                with_ts.swap(i, j);
-            }
-            i += 1;
-        }
-    }
-    let iso_dates: Vec<Option<String>> = with_ts.iter().map(|(_, iso)| iso.clone()).collect();
-    let records: Vec<crate::Record> = with_ts.into_iter().map(|(r, _)| r).collect();
-    Ok(CachedDataSet { records, iso_dates, has_non_triggers })
+fn lock_cache(cache: &CacheState) -> std::sync::MutexGuard<'_, CacheInner> {
+    cache.inner.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn cached_records(state: &AppState, path: &str, refresh: bool) -> Result<Arc<CachedDataSet>, QueryError> {
-    // Quick check with read lock
-    if !refresh {
-        if let Some(data) = state.cache.read().unwrap().get(path) {
-            return Ok(Arc::clone(data));
+fn cached_records(
+    state: &AppState,
+    key: &str,
+    source: &Source,
+    refresh: bool,
+) -> Result<Arc<CachedDataSet>, QueryError> {
+    let mut guard = lock_cache(&state.cache);
+    let mut needs_refresh = refresh;
+    loop {
+        enum Action {
+            Return(Result<Arc<CachedDataSet>, QueryError>),
+            Wait(u64),
+            Load,
+        }
+        let action = {
+            let slot = guard.map.entry(key.to_owned()).or_default();
+            if slot.loading {
+                Action::Wait(slot.epoch)
+            } else if !needs_refresh {
+                match &slot.data {
+                    Some(data) if slot.loaded_at.elapsed() <= CACHE_TTL => {
+                        Action::Return(Ok(Arc::clone(data)))
+                    }
+                    Some(_) => {
+                        slot.data = None;
+                        Action::Load
+                    }
+                    None => Action::Load,
+                }
+            } else {
+                // Invalidate the previous version, but share the reload with
+                // any concurrent requests instead of starting duplicates.
+                slot.data = None;
+                Action::Load
+            }
+        };
+
+        match action {
+            Action::Return(res) => return res,
+            Action::Wait(epoch) => {
+                loop {
+                    let still_loading = match guard.map.get(key) {
+                        Some(slot) => slot.loading && slot.epoch == epoch,
+                        None => false,
+                    };
+                    if !still_loading {
+                        break;
+                    }
+                    guard = state
+                        .cache
+                        .cv
+                        .wait(guard)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+                if let Some(slot) = guard.map.get(key) {
+                    if let Some(res) = &slot.last_result {
+                        return res.clone();
+                    }
+                }
+                needs_refresh = false;
+            }
+            Action::Load => {
+                if let Some(slot) = guard.map.get_mut(key) {
+                    slot.loading = true;
+                }
+                drop(guard);
+
+                let result = load_records_for(state, source).map(Arc::new);
+
+                let mut guard = lock_cache(&state.cache);
+                let slot = guard.map.entry(key.to_owned()).or_default();
+                slot.loading = false;
+                slot.epoch = slot.epoch.wrapping_add(1);
+                match &result {
+                    Ok(data) => {
+                        slot.data = Some(Arc::clone(data));
+                        slot.loaded_at = Instant::now();
+                        slot.last_result = Some(Ok(Arc::clone(data)));
+                    }
+                    Err(e) => {
+                        slot.data = None;
+                        slot.last_result = Some(Err(*e));
+                    }
+                }
+                evict_cache_locked(&mut guard, key);
+                state.cache.cv.notify_all();
+                return result;
+            }
         }
     }
-    // Load outside any lock
-    let data = Arc::new(load_records(path)?);
-    // Insert with write lock (brief)
-    let mut cache = state.cache.write().unwrap();
-    if refresh {
-        cache.remove(path);
+}
+
+fn evict_cache_locked(guard: &mut CacheInner, keep_key: &str) {
+    let total_records: usize = guard
+        .map
+        .values()
+        .filter_map(|slot| slot.data.as_ref())
+        .map(|d| d.records.len())
+        .sum();
+    let mut total = total_records;
+    while guard.map.len() > MAX_CACHE_ENTRIES || total > MAX_CACHED_RECORDS {
+        let candidate = guard
+            .map
+            .iter()
+            .filter(|(k, slot)| k.as_str() != keep_key && !slot.loading && slot.data.is_some())
+            .min_by_key(|(_, slot)| slot.loaded_at)
+            .map(|(k, _)| k.clone());
+        let Some(candidate) = candidate else {
+            break;
+        };
+        if let Some(slot) = guard.map.get(&candidate) {
+            if let Some(data) = &slot.data {
+                total = total.saturating_sub(data.records.len());
+            }
+        }
+        guard.map.remove(&candidate);
     }
-    cache.insert(path.to_owned(), Arc::clone(&data));
-    Ok(data)
 }
 
 pub fn view_for_file(path: &str) -> View {
-    let fname = std::path::Path::new(path)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
-    let view_file = if fname.to_ascii_lowercase().contains("reu") {
+    let p = Path::new(path);
+    let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    view_for_name_and_dir(fname, p.parent())
+}
+
+fn view_for_name_and_dir(fname: &str, parent: Option<&Path>) -> View {
+    let lower = fname.to_ascii_lowercase();
+    let view_file = if lower.contains("reu") {
         "view_reu.json"
-    } else if fname.ends_with(".OUT") || fname.ends_with(".out") {
+    } else if lower.ends_with(".out") {
         "view_core.json"
     } else {
         ""
@@ -452,17 +880,16 @@ pub fn view_for_file(path: &str) -> View {
     if view_file.is_empty() {
         return View { operations: vec![] };
     }
-    let view_path = std::path::Path::new(path)
-        .parent()
-        .unwrap_or(std::path::Path::new("."))
-        .join(view_file);
-    if let Ok(file) = File::open(&view_path) {
-        if let Ok(v) = serde_json::from_reader(file) {
-            return v;
+    if let Some(parent) = parent {
+        let view_path = parent.join(view_file);
+        if let Ok(file) = File::open(&view_path) {
+            if let Ok(v) = serde_json::from_reader(file) {
+                return v;
+            }
         }
     }
     if let Ok(exe) = std::env::current_exe() {
-        let exe_dir = exe.parent().unwrap_or(std::path::Path::new("."));
+        let exe_dir = exe.parent().unwrap_or(Path::new("."));
         let view_path = exe_dir.join(view_file);
         if let Ok(file) = File::open(&view_path) {
             if let Ok(v) = serde_json::from_reader(file) {
@@ -477,8 +904,8 @@ pub fn view_for_file(path: &str) -> View {
         }
     }
     if let Ok(file) = File::open(view_file) {
-        if let Ok(v) = serde_json::from_reader(file) {
-            return v;
+        if let Ok(file) = serde_json::from_reader(file) {
+            return file;
         }
     }
     embedded_view(view_file).unwrap_or_else(|| View { operations: vec![] })
@@ -510,7 +937,9 @@ pub fn matches_user_filter(user: &str, filters: &[String]) -> bool {
     if filters.is_empty() {
         return true;
     }
-    filters.iter().any(|f| f.len() == user.len() && f.as_bytes().eq_ignore_ascii_case(user.as_bytes()))
+    filters
+        .iter()
+        .any(|f| f.len() == user.len() && f.as_bytes().eq_ignore_ascii_case(user.as_bytes()))
 }
 
 fn detect_op_class(msg: &str) -> &'static str {
@@ -519,24 +948,38 @@ fn detect_op_class(msg: &str) -> &'static str {
         .split(|c: char| c.is_whitespace() || c == '(')
         .next()
         .unwrap_or("");
-    if first.len() < 2 { return ""; }
+    if first.len() < 2 {
+        return "";
+    }
     let b = first.as_bytes();
     match b[0] | 32 {
         b's' if (b.len() == 6 && b[1..].eq_ignore_ascii_case(b"elect"))
-            || (b.len() == 4 && b[1..].eq_ignore_ascii_case(b"with")) => "select",
+            || (b.len() == 4 && b[1..].eq_ignore_ascii_case(b"with")) =>
+        {
+            "select"
+        }
         b'i' if b.len() == 6 && b[1..].eq_ignore_ascii_case(b"nsert") => "insert",
         b'u' if b.len() == 6 && b[1..].eq_ignore_ascii_case(b"pdate") => "update",
         b'd' if (b.len() == 6 && b[1..].eq_ignore_ascii_case(b"elete"))
             || (b.len() == 4 && b[1..].eq_ignore_ascii_case(b"rop"))
-            || (b.len() == 8 && b[1..].eq_ignore_ascii_case(b"runcate")) => "delete",
+            || (b.len() == 8 && b[1..].eq_ignore_ascii_case(b"runcate")) =>
+        {
+            "delete"
+        }
         b'c' if (b.len() == 6 && b[1..].eq_ignore_ascii_case(b"reate"))
-            || (b.len() == 5 && b[1..].eq_ignore_ascii_case(b"lter")) => "create",
+            || (b.len() == 5 && b[1..].eq_ignore_ascii_case(b"lter")) =>
+        {
+            "create"
+        }
         b'm' if b.len() == 5 && b[1..].eq_ignore_ascii_case(b"erge") => "merge",
         b'b' if b.len() == 5 && b[1..].eq_ignore_ascii_case(b"egin") => "begin",
         b'e' if (b.len() == 4 && b[1..].eq_ignore_ascii_case(b"xec"))
             || (b.len() == 7 && b[1..].eq_ignore_ascii_case(b"xecute"))
             || (b.len() == 4 && b[1..].eq_ignore_ascii_case(b"all"))
-            || (b.len() == 7 && b[1..].eq_ignore_ascii_case(b"eclare")) => "exec",
+            || (b.len() == 7 && b[1..].eq_ignore_ascii_case(b"eclare")) =>
+        {
+            "exec"
+        }
         b'c' if b.len() == 6 && b[1..].eq_ignore_ascii_case(b"ommit") => "commit",
         _ => "",
     }
@@ -555,7 +998,9 @@ pub fn date_str_to_iso(s: &str) -> Option<String> {
     let v0 = segs.next()?.parse::<u32>().ok()?;
     let v1 = segs.next()?.parse::<u32>().ok()?;
     let v2 = segs.next()?.parse::<u32>().ok()?;
-    if segs.next().is_some() { return None; }
+    if segs.next().is_some() {
+        return None;
+    }
     let (d, m, y) = if s.contains(',') {
         (v0, v1, v2)
     } else {

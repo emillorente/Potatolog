@@ -1,10 +1,10 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::io::{Error as IoError};
+use std::io::Error as IoError;
 
-use crate::{Color, Record};
 use crate::filters::{Condition, Expression, Operation, View};
 use crate::readers::LogReader;
+use crate::{Color, Record};
 
 #[derive(Default)]
 struct FilterInner {
@@ -36,39 +36,42 @@ impl FilterInner {
                 .find(|(k, _)| k == name)
                 .map(|(_, v)| Cow::Borrowed(v.as_str()))
                 .unwrap_or(Cow::Borrowed("")),
-            Expression::LastVarValue(name) => self.variables_last.get(name)
+            Expression::LastVarValue(name) => self
+                .variables_last
+                .get(name)
                 .map(|v| Cow::Borrowed(v.as_str()))
                 .unwrap_or(Cow::Borrowed("")),
             Expression::Constant(value) => Cow::Borrowed(value),
         }
     }
 
-    fn apply_operations(
-        &mut self,
-        record: &mut Record,
-        operations: &[Operation],
-    ) -> bool {
+    fn apply_operations(&mut self, record: &mut Record, operations: &[Operation]) -> bool {
         for operation in operations {
             match operation {
-                Operation::If { condition, then_ops, else_ops } => {
-                    match condition {
-                        Condition::Match { expression, pattern } => {
-                            let value = self.evaluate(expression, record);
-                            if let Some(m) =  pattern.match_string(&value) {
-                                for (k, v) in m {
-                                    self.set_variable(record, &k, &v);
-                                }
-                                if !self.apply_operations(record, then_ops) {
-                                    return false;
-                                }
-                            } else {
-                                if !self.apply_operations(record, else_ops) {
-                                    return false;
-                                }
+                Operation::If {
+                    condition,
+                    then_ops,
+                    else_ops,
+                } => match condition {
+                    Condition::Match {
+                        expression,
+                        pattern,
+                    } => {
+                        let value = self.evaluate(expression, record);
+                        if let Some(m) = pattern.match_string(&value) {
+                            for (k, v) in m {
+                                self.set_variable(record, &k, &v);
+                            }
+                            if !self.apply_operations(record, then_ops) {
+                                return false;
+                            }
+                        } else {
+                            if !self.apply_operations(record, else_ops) {
+                                return false;
                             }
                         }
                     }
-                }
+                },
                 Operation::Set { target, expression } => {
                     let value = self.evaluate(expression, record).into_owned();
                     self.set_variable(record, target, &value);
@@ -95,8 +98,11 @@ impl FilteredLogIterator {
             };
             let mut record = Record::new(text);
 
-            if !self.filter.apply_operations(&mut record, &self.view.operations) {
-                continue
+            if !self
+                .filter
+                .apply_operations(&mut record, &self.view.operations)
+            {
+                continue;
             }
 
             return Ok(Some(record));
